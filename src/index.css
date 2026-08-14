@@ -1,0 +1,33 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --color-brand: #C5A028; /* Gold */
+  --color-brand-dark: #001F3F; /* Navy Blue */
+  --color-navy: #001F3F;
+  --color-gold: #C5A028;
+  --color-success: #10b981;
+  --color-error: #ef4444;
+}
+
+body {
+  @apply font-sans antialiased bg-white text-slate-900;
+}
+
+.glass-card {
+  @apply bg-white border border-slate-200/40 shadow-xl shadow-slate-200/20 rounded-3xl;
+}
+
+.premium-shadow {
+  box-shadow: 0 10px 40px -10px rgba(0, 0, 0, 0.08), 0 20px 25px -5px rgba(0, 0, 0, 0.03);
+}
+
+.gold-gradient {
+  background: linear-gradient(135deg, #C5A028 0%, #E8C14C 100%);
+}
+
+.navy-gradient {
+  background: linear-gradient(135deg, #001F3F 0%, #003366 100%);
+}
