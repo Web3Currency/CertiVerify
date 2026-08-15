@@ -22,7 +22,7 @@ if (!supabaseUrl || !supabaseServiceKey) {
   console.warn('Backend warning: SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY not configured.');
 }
 
-const supabase = (supabaseUrl && supabaseServiceKey) 
+const supabase = (supabaseUrl && supabaseServiceKey)
   ? createClient(supabaseUrl, supabaseServiceKey)
   : null;
 
@@ -30,9 +30,15 @@ const supabase = (supabaseUrl && supabaseServiceKey)
 const certificateCache = new NodeCache({ stdTTL: 300 });
 
 /**
- * Middleware to verify Supabase JWT
- * Ensures only authenticated admins can access modification routes
+ * Verify a Supabase access token and require an explicit admin authorization claim.
+ *
+ * ADMIN_USER_ID is preferred because it is immutable and does not depend on
+ * user-editable metadata. ADMIN_EMAIL is supported as a deployment fallback.
+ * Set at least one of these environment variables in production.
  */
+const ADMIN_USER_ID = process.env.ADMIN_USER_ID?.trim();
+const ADMIN_EMAIL = process.env.ADMIN_EMAIL?.trim().toLowerCase();
+
 const authenticateAdmin = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -40,11 +46,19 @@ const authenticateAdmin = async (req: express.Request, res: express.Response, ne
     return res.status(401).json({ error: 'Authentication required' });
   }
 
-  const token = authHeader.split(' ')[1];
-  
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+
   try {
     if (!supabase) throw new Error('Supabase not configured');
-    
+
+    if (!ADMIN_USER_ID && !ADMIN_EMAIL) {
+      console.error('[Security] No admin authorization principal configured.');
+      return res.status(503).json({ error: 'Admin authorization is not configured' });
+    }
+
     const { data: { user }, error } = await supabase.auth.getUser(token);
 
     if (error || !user) {
@@ -52,7 +66,15 @@ const authenticateAdmin = async (req: express.Request, res: express.Response, ne
       return res.status(403).json({ error: 'Invalid or expired session' });
     }
 
-    // Attach user to request for logging
+    const isAdmin =
+      (ADMIN_USER_ID && user.id === ADMIN_USER_ID) ||
+      (ADMIN_EMAIL && user.email?.toLowerCase() === ADMIN_EMAIL);
+
+    if (!isAdmin) {
+      console.warn(`[Security] Authenticated non-admin attempted admin access: ${user.id}`);
+      return res.status(403).json({ error: 'Admin access required' });
+    }
+
     (req as any).user = user;
     next();
   } catch (err) {
@@ -71,25 +93,21 @@ async function startServer() {
   app.use(cors());
   app.use(express.json());
 
-  // Rate Limiting: 2 requests every 5 minutes per IP
   const verifyLimiter = rateLimit({
-    windowMs: 5 * 60 * 1000, // 5 minutes
-    max: 10, // Increased slightly for usability during demo, but strict per user intent
+    windowMs: 5 * 60 * 1000,
+    max: 10,
     message: { error: 'Too many verification attempts. Please try again in 5 minutes.' },
     standardHeaders: true,
     legacyHeaders: false,
     validate: { xForwardedForHeader: false },
   });
 
-  // Input Validation Schema
   const verifySchema = z.object({
     id: z.string().min(3).max(50).regex(/^[a-zA-Z0-9_\-]+$/),
   });
 
-  // API Verification Endpoint
   app.post('/api/verify', verifyLimiter, async (req, res) => {
     try {
-      // 1. Input Validation
       const validation = verifySchema.safeParse(req.body);
       if (!validation.success) {
         return res.status(400).json({ error: 'Invalid certificate ID format' });
@@ -98,17 +116,14 @@ async function startServer() {
       const { id } = validation.data;
       const cleanId = id.trim().toUpperCase();
 
-      // 2. Request Delay (Security measure to slow down bots)
       await new Promise(resolve => setTimeout(resolve, 800));
 
-      // 3. Caching: Check if result is already in cache
       const cachedResult = certificateCache.get(cleanId);
       if (cachedResult) {
         console.log(`[Cache Hit] Serving certificate ${cleanId} from cache.`);
         return res.json(cachedResult);
       }
 
-      // 4. Query Supabase (Backend Only)
       if (!supabase) {
         return res.status(503).json({ error: 'Certificate service temporarily unavailable (Supabase not configured)' });
       }
@@ -121,8 +136,8 @@ async function startServer() {
         .single();
 
       if (error) {
-        if (error.code === 'PGRST116') { // Not found
-          certificateCache.set(cleanId, null); // Cache negative results too
+        if (error.code === 'PGRST116') {
+          certificateCache.set(cleanId, null);
           return res.status(404).json({ error: 'Certificate not found' });
         }
         console.error('Supabase Error:', error);
@@ -130,16 +145,15 @@ async function startServer() {
       }
 
       let publicPdfUrl = data.pdf_url;
-      
-      // If we have a PDF URL, generate a 10-minute signed URL for security
+
       if (publicPdfUrl && publicPdfUrl.includes('/storage/v1/object/public/pdfs/')) {
         try {
           const filePath = publicPdfUrl.split('/public/pdfs/')[1];
           if (filePath && supabase) {
             const { data: signedData, error: signedError } = await supabase.storage
               .from('pdfs')
-              .createSignedUrl(filePath, 600); // 10 minutes
-            
+              .createSignedUrl(filePath, 600);
+
             if (!signedError && signedData) {
               publicPdfUrl = signedData.signedUrl;
               console.log(`[Security] Generated signed URL for certificate ${cleanId}`);
@@ -147,7 +161,7 @@ async function startServer() {
           }
         } catch (storageErr) {
           console.error('[Security] Failed to generate signed URL:', storageErr);
-          // Fallback to public URL if signed fails (if bucket is public)
+          // Fallback to the original URL only when signing is unavailable.
         }
       }
 
@@ -161,7 +175,6 @@ async function startServer() {
         pdfUrl: publicPdfUrl
       };
 
-      // 5. Update Cache
       certificateCache.set(cleanId, result);
 
       return res.json(result);
@@ -171,7 +184,7 @@ async function startServer() {
     }
   });
 
-  // Admin Endpoints (Protected by JWT Auth)
+  // All certificate management endpoints require an authenticated admin.
   app.get('/api/certificates', authenticateAdmin, async (req, res) => {
     if (!supabase) return res.status(503).json({ error: 'Database not connected' });
     const { data, error } = await supabase.from('certificates').select('*').order('created_at', { ascending: false });
@@ -183,10 +196,8 @@ async function startServer() {
     if (!supabase) return res.status(503).json({ error: 'Database not connected' });
     const { error } = await supabase.from('certificates').insert(req.body);
     if (error) return res.status(500).json({ error: error.message });
-    
+
     console.log(`[Admin Action] User ${(req as any).user.email} created certificate ${req.body.certificate_id}`);
-    
-    // Invalidate cache on change
     if (req.body.certificate_id) certificateCache.del(req.body.certificate_id.toUpperCase());
     res.status(201).json({ success: true });
   });
@@ -195,10 +206,8 @@ async function startServer() {
     if (!supabase) return res.status(503).json({ error: 'Database not connected' });
     const { error } = await supabase.from('certificates').update(req.body).eq('certificate_id', req.params.id);
     if (error) return res.status(500).json({ error: error.message });
-    
+
     console.log(`[Admin Action] User ${(req as any).user.email} updated certificate ${req.params.id}`);
-    
-    // Invalidate cache on change
     certificateCache.del(req.params.id.toUpperCase());
     res.json({ success: true });
   });
@@ -207,15 +216,12 @@ async function startServer() {
     if (!supabase) return res.status(503).json({ error: 'Database not connected' });
     const { error } = await supabase.from('certificates').delete().eq('certificate_id', req.params.id);
     if (error) return res.status(500).json({ error: error.message });
-    
+
     console.log(`[Admin Action] User ${(req as any).user.email} deleted certificate ${req.params.id}`);
-    
-    // Invalidate cache on change
     certificateCache.del(req.params.id.toUpperCase());
     res.json({ success: true });
   });
 
-  // Vite middleware for development
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -223,7 +229,6 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    // Static file serving for production
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
     app.get('*', (req, res) => {
